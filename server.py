@@ -445,26 +445,41 @@ select { font-size: 1.1rem; padding: 10px; border: 2px solid #d1c4e9; border-rad
 .tile.fresh { background: linear-gradient(180deg, #fffbe0, #ffe9a8); }
 .tile.locked { cursor: default; }
 .tile.small { width: min(7vw, calc(30px * var(--s))); font-size: min(4vw, calc(16px * var(--s))); box-shadow: 0 2px 0 #b8a676; }
-#table { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; min-height: 3rem; }
-.set { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 6px; border-radius: 12px;
-  border: 2px solid transparent; background: rgba(46,125,50,.08); }
+#table { display: flex; flex-direction: row; flex-wrap: wrap; gap: 8px; margin-top: 8px; min-height: 3rem;
+  align-items: flex-start; }
+.set { display: flex; flex-wrap: wrap; gap: 3px; align-items: center; padding: 5px; border-radius: 12px;
+  border: 2px solid transparent; background: rgba(46,125,50,.08); flex: 0 1 auto; max-width: 100%; }
 .set.ok { border-color: #66bb6a; }
 .set.bad { border-color: #e53935; background: rgba(229,57,53,.08); }
 .slot { border: 2px dashed #8e24aa; background: rgba(255,255,255,.7); color: #6a1b9a; border-radius: 10px;
   font-weight: 800; font-size: .9rem; padding: 6px 10px; cursor: pointer; }
 .set .slot { align-self: stretch; min-width: 2.6rem; }
-.slot.newset, #torack { width: 100%; margin-top: 8px; padding: 10px; }
+.seltools { display: flex; gap: 8px; }
+.seltools .slot { flex: 1 1 0; margin-top: 8px; padding: 9px; font-size: 1rem; }
 .empty { color: #777; font-size: .95rem; padding: 6px; }
-.btnrow { display: flex; gap: 8px; flex-wrap: wrap; }
-.btnrow .big { flex: 1 1 8rem; font-size: 1.05rem; }
+.btnrow { display: flex; gap: 6px; }
+.btnrow .big { flex: 1 1 0; font-size: 1rem; padding: .55em .3em; margin-top: 0; white-space: nowrap; }
 button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
-.rack { min-height: 3rem; margin-top: 8px; }
+.rack { min-height: 3rem; margin-top: 6px; max-height: 34vh; overflow-y: auto; padding-top: 8px; }
+/* your hand stays docked at the bottom of the screen while the table scrolls above it */
+.rackcard { position: sticky; bottom: 0; z-index: 20; padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  box-shadow: 0 -6px 18px rgba(60,20,90,.22); border-radius: 16px 16px 0 0; }
 .sorts { display: flex; gap: 6px; }
 .sorts .iconbtn { padding: 5px 9px; }
 .tablecard, .rackcard { background: rgba(255,255,255,.94); }
 .chipname .cnt { opacity: .8; font-weight: 600; margin-left: 4px; }
 .rules p { font-size: .95rem; line-height: 1.45; margin: 8px 0; }
 .frow { margin-top: 8px; }
+
+/* compact table + solid docked hand */
+.rackcard { background: #fff !important; }
+.set .tile { width: min(8.2vw, calc(38px * var(--s))); font-size: min(4.6vw, calc(20px * var(--s)));
+  border-radius: 6px; box-shadow: 0 2px 0 #b8a676; }
+.set .slot { min-width: 1.9rem; padding: 2px 6px; }
+.rack .tile { width: min(9.6vw, calc(46px * var(--s))); }
+.rack { max-height: 28vh; }
+.seltools .slot { padding: 6px; font-size: .95rem; margin-top: 6px; }
+.btnrow .big { padding: .5em .3em; }
 </style></head>
 <body><div class="wrap">
 
@@ -533,11 +548,6 @@ button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
   <div class="order" id="order"></div>
   <div class="card" id="status"></div>
   <div class="err hidden" id="error"></div>
-  <div class="btnrow" id="btnrow">
-    <button class="big done" id="endbtn">✔ End turn</button>
-    <button class="big reset" id="resetbtn">↺ Reset turn</button>
-    <button class="big roll" id="drawbtn">🎴 Draw a tile</button>
-  </div>
   <div class="card hidden" id="againbox">
     <label>Who starts the next game?</label>
     <select id="againsel"></select>
@@ -550,14 +560,21 @@ button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
   <div class="card tablecard" id="tablecard">
     <div class="me"><span>🟩 Table</span><span class="small" id="poolinfo"></span></div>
     <div id="table"></div>
-    <button class="slot newset hidden" id="newset">➕ New set with selected tiles</button>
   </div>
   <div class="card rackcard" id="rackcard">
+    <div class="btnrow" id="btnrow">
+      <button class="big done" id="endbtn">✔ End turn</button>
+      <button class="big reset" id="resetbtn">↺ Reset</button>
+      <button class="big roll" id="drawbtn">🎴 Draw a tile</button>
+    </div>
+    <div class="seltools">
+      <button class="slot newset hidden" id="newset">➕ New set</button>
+      <button class="slot hidden" id="torack">⬇ Back to my rack</button>
+    </div>
     <div class="me"><span id="rackhead">Your tiles</span>
       <span class="sorts"><button class="iconbtn" id="sortnum">1 2 3</button>
       <button class="iconbtn" id="sortcol">🎨</button></span></div>
     <div class="tilerow rack" id="rack"></div>
-    <button class="slot hidden" id="torack">⬇ Put selected back on my rack</button>
   </div>
 </div>
 
@@ -1048,18 +1065,15 @@ function draw() {
     status = `🎉 <b>Game over</b> — ${esc(v.final.reason)}. <b>${esc(v.final.winner)} wins!</b> 🏆`;
   } else if (mine) {
     if (!v.initial_done) {
-      status = `<b>Your first play:</b> make new sets from your own tiles worth at least <b>30 points</b> `
-             + `(now <b>${chk.meld}</b>). Can't? Then draw a tile.`;
+      status = `<b>First play:</b> new sets from your own tiles worth <b>30+ points</b> (now <b>${chk.meld}</b>).`;
     } else {
-      status = `Make <b>runs</b> (same colour, in a row) or <b>groups</b> (same number, different colours). `
-             + `You may rearrange the table — every set must be valid when you end your turn.`;
+      status = `Rearrange freely — every set must be valid when you end your turn.`;
     }
-    status += `<br><span class="small">Tap tiles to select them, then tap <b>+</b> on a set or <b>New set</b>. `
-            + `You played ${chk.played} tile${chk.played === 1 ? "" : "s"} this turn.</span>`;
+    status += `<br><span class="small">Tap tiles, then <b>+</b> on a set or <b>New set</b> · played this turn: ${chk.played}</span>`;
   } else {
     const me = v.players.find((p) => p.name === v.me);
     status = `<b>${esc(v.active_name)}</b> is playing — watch the table change.`
-           + (me && !me.out ? `<br><span class="small">Your first play must be worth 30 points.</span>` : "");
+           + (me && !me.out ? ` <span class="small">(Your first play needs 30+ points.)</span>` : "");
   }
   $("status").innerHTML = status;
   $("status").classList.toggle("over", !!v.over);
