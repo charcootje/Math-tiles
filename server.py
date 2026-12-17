@@ -48,18 +48,32 @@ def clean_chat(text):
 # --------------------------------------------------------------------------- #
 TILE_COLOURS = ["red", "blue", "orange", "black"]
 JOKER = 4
-RACK_START = 14
-FIRST_MELD = 30
+DEFAULT_OPTIONS = {"jokers": 2, "first": 30, "start": 14, "wrap": False, "hints": True}
 
 
-def make_tiles():
+def clean_options(raw):
+    """Host's game options, checked and limited to the allowed choices."""
+    o = dict(DEFAULT_OPTIONS)
+    if isinstance(raw, dict):
+        if raw.get("jokers") in (2, 4):
+            o["jokers"] = raw["jokers"]
+        if raw.get("first") in (0, 20, 30):
+            o["first"] = raw["first"]
+        if raw.get("start") in (10, 14):
+            o["start"] = raw["start"]
+        o["wrap"] = bool(raw.get("wrap", o["wrap"]))
+        o["hints"] = bool(raw.get("hints", o["hints"]))
+    return o
+
+
+def make_tiles(jokers=2):
     tiles, tid = [], 0
     for _copy in range(2):
         for c in range(4):
             for n in range(1, 14):
                 tiles.append({"id": tid, "c": c, "n": n})
                 tid += 1
-    for _j in range(2):
+    for _j in range(jokers):
         tiles.append({"id": tid, "c": JOKER, "n": 0})
         tid += 1
     return tiles
@@ -69,8 +83,9 @@ def penalty_value(t):
     return 30 if t["c"] == JOKER else t["n"]
 
 
-def analyse_set(tiles):
-    """Returns (valid, points). Jokers count as the tile they stand in for."""
+def analyse_set(tiles, wrap=False):
+    """Returns (valid, points). Jokers count as the tile they stand in for.
+    With wrap=True a run may go round the corner, e.g. 12-13-1-2."""
     n = len(tiles)
     if n < 3:
         return False, 0
@@ -84,16 +99,13 @@ def analyse_set(tiles):
         best = num * n
     # run: one colour, consecutive numbers (jokers fill gaps or extend)
     if n <= 13 and len(set(colours)) <= 1 and len(numbers) == len(real):
-        if real:
-            lo, hi = min(numbers), max(numbers)
-            if hi - lo + 1 <= n:
-                start = min(lo, 14 - n)
-                pts = sum(range(start, start + n))
+        for start in range(1, 14):
+            if not wrap and start + n - 1 > 13:
+                break
+            window = [((start - 1 + k) % 13) + 1 for k in range(n)]
+            if numbers <= set(window):
+                pts = sum(window)
                 best = pts if best is None else max(best, pts)
-        else:
-            start = 14 - n
-            pts = sum(range(start, start + n))
-            best = pts if best is None else max(best, pts)
     return best is not None, (best or 0)
 
 
@@ -102,19 +114,24 @@ class TilesPlayer:
         self.name = name
         self.rack = []
         self.initial_done = False
+        self.turns = 0
 
 
 class TilesGame:
     MAX_PLAYERS = 4
 
-    def __init__(self, names, first=0):
-        self.tiles = make_tiles()
+    def __init__(self, names, first=0, options=None):
+        self.options = clean_options(options)
+        self.wrap = self.options["wrap"]
+        self.first_meld = self.options["first"]
+        self.tiles = make_tiles(self.options["jokers"])
         self.by_id = {t["id"]: t for t in self.tiles}
         self.pool = [t["id"] for t in self.tiles]
         random.shuffle(self.pool)
         self.players = [TilesPlayer(n) for n in names]
         for p in self.players:
-            p.rack = [self.pool.pop() for _ in range(RACK_START)]
+            p.rack = [self.pool.pop() for _ in range(self.options["start"])]
+            p.initial_done = self.first_meld == 0
         self.table = []
         self.active = first if 0 <= first < len(names) else 0
         self.away = set()
@@ -184,7 +201,7 @@ class TilesGame:
         if not played:
             return "Play at least one tile from your rack, or draw a tile."
         for k, s in enumerate(table, 1):
-            ok, _ = analyse_set(self.tiles_of(s))
+            ok, _ = analyse_set(self.tiles_of(s), self.wrap)
             if not ok:
                 return f"Set {k} is not a valid run or group yet."
         if not p.initial_done:
@@ -196,9 +213,9 @@ class TilesGame:
                 else:
                     return ("Before your first 30 points you can't change the sets that are "
                             "already on the table — only add new sets of your own.")
-            points = sum(analyse_set(self.tiles_of(s))[1] for s in remaining)
-            if points < FIRST_MELD:
-                return f"Your first play must be worth at least {FIRST_MELD} points (now {points})."
+            points = sum(analyse_set(self.tiles_of(s), self.wrap)[1] for s in remaining)
+            if points < self.first_meld:
+                return f"Your first play must be worth at least {self.first_meld} points (now {points})."
         return None
 
     # actions -----------------------------------------------------------------------
@@ -216,6 +233,7 @@ class TilesGame:
         elif a == "reset":
             self.draft_table = self.draft_rack = None
         elif a == "draw":
+            p.turns += 1
             if self.pool:
                 p.rack.append(self.pool.pop())
                 self.passes = 0
@@ -240,7 +258,8 @@ class TilesGame:
                 self.errors[pidx] = err
                 return notes
             played = len(self.snap_rack) - len(rack)
-            first = not p.initial_done
+            first = not p.initial_done and self.first_meld > 0
+            p.turns += 1
             self.table, p.rack = table, rack
             p.initial_done = True
             self.passes = 0
@@ -256,6 +275,16 @@ class TilesGame:
     def finish(self, winner):
         self.over = True
         rack_points = [sum(penalty_value(self.by_id[i]) for i in p.rack) for p in self.players]
+        if len(self.players) == 1:           # solo game
+            p = self.players[0]
+            if winner is not None:
+                reason = f"you played all your tiles in {p.turns} turn{'s' if p.turns != 1 else ''}"
+            else:
+                reason = (f"no tiles left to draw — {len(p.rack)} tile"
+                          f"{'s' if len(p.rack) != 1 else ''} left on your rack after {p.turns} turn"
+                          f"{'s' if p.turns != 1 else ''}")
+            self.result = {"winner": 0, "scores": [-rack_points[0]], "reason": reason}
+            return
         if winner is None:   # blocked: lowest rack wins
             winner = min(range(len(self.players)), key=lambda k: rack_points[k])
             scores = [-v for v in rack_points]
@@ -280,6 +309,7 @@ class TilesGame:
             "start_sets": [list(s) for s in self.snap_table] if mine else [],
             "initial_done": self.players[k].initial_done,
             "pool": len(self.pool),
+            "options": self.options, "solo": len(self.players) == 1,
             "players": [{"name": p.name, "count": len(p.rack), "out": p.initial_done,
                          "away": j in self.away, "active": j == self.active}
                         for j, p in enumerate(self.players)],
@@ -480,6 +510,21 @@ button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
 .rack { max-height: 28vh; }
 .seltools .slot { padding: 6px; font-size: .95rem; margin-top: 6px; }
 .btnrow .big { padding: .5em .3em; }
+
+/* game options + hints */
+.opts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; margin-top: 10px; }
+.opts label { font-size: .85rem; }
+.opts select { margin-top: 2px; font-size: .95rem; padding: 7px; }
+@media (max-width: 420px) { .opts { grid-template-columns: 1fr; } }
+button.big.hintbtn { background: linear-gradient(135deg, #ffd54f, #ffa000); color: #4a2c00; }
+.set.hintset { box-shadow: 0 0 0 3px #ffb300, 0 0 14px rgba(255,179,0,.8); }
+.tile.hint { box-shadow: 0 0 0 3px #ffb300, 0 4px 10px rgba(255,160,0,.6); }
+
+/* never let the button bar make the page wider than the phone */
+html, body { overflow-x: hidden; }
+.btnrow .big { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#error.hintmsg { color: #5d3d00; background: #fff3cd; border: 2px solid #ffca28; border-radius: 12px;
+  padding: 8px 10px; font-weight: 600; }
 </style></head>
 <body><div class="wrap">
 
@@ -522,6 +567,8 @@ button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
       After that you may rearrange everything on the table, as long as every set is valid when you end your turn.</p>
       <p>Can't or don't want to play? <b>Draw a tile</b>. The first player with no tiles left wins.
       The <b>★ joker</b> can stand in for any tile.</p>
+      <p>You can also <b>play alone</b>: create a game and start it without inviting anyone.
+      The host can choose options like 4 jokers, a lower first play and runs that wrap around (12-13-1).</p>
     </details>
   </div>
 </div>
@@ -538,8 +585,10 @@ button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
   <div class="card hidden" id="hostbox">
     <label>Who starts?</label>
     <select id="firstsel"></select>
+    <div class="opts" id="opts1"></div>
     <button class="big done" id="startbtn">▶ Start game</button>
   </div>
+  <div class="card small hidden" id="rulesinfo"></div>
   <button class="big leave" id="leavelobby">🚪 Leave lobby</button>
 </div>
 
@@ -551,6 +600,7 @@ button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
   <div class="card hidden" id="againbox">
     <label>Who starts the next game?</label>
     <select id="againsel"></select>
+    <details class="codebox"><summary>Change the game options</summary><div class="opts" id="opts2"></div></details>
     <button class="big join" id="againbtn">🔁 Play again</button>
   </div>
   <div class="small hidden" id="againwait">Waiting for <b id="hostname"></b> to start a new game…</div>
@@ -563,9 +613,10 @@ button.big.reset { background: linear-gradient(135deg, #90a4ae, #546e7a); }
   </div>
   <div class="card rackcard" id="rackcard">
     <div class="btnrow" id="btnrow">
-      <button class="big done" id="endbtn">✔ End turn</button>
+      <button class="big done" id="endbtn" title="End your turn">✔ End</button>
       <button class="big reset" id="resetbtn">↺ Reset</button>
-      <button class="big roll" id="drawbtn">🎴 Draw a tile</button>
+      <button class="big roll" id="drawbtn">🎴 Draw</button>
+      <button class="big hintbtn hidden" id="hintbtn">💡 Hint</button>
     </div>
     <div class="seltools">
       <button class="slot newset hidden" id="newset">➕ New set</button>
@@ -768,11 +819,11 @@ async function create() {
   } catch (e) { $("joinerr").textContent = "Could not reach the server. Try again in a moment."; }
 }
 
-async function startGame(first) {
+async function startGame(first, options) {
   if (busy) return;
   busy = true;
   try {
-    const r = await api("/api/start", { room, token, first });
+    const r = await api("/api/start", { room, token, first, options });
     if (!r.error) render(r);
   } catch (e) {} finally { busy = false; }
 }
@@ -866,6 +917,19 @@ let draftTimer = null;
 
 function remember(list) { for (const t of list) TILE[t.id] = t; }
 
+function wrapOn() { return !!(view && view.options && view.options.wrap); }
+function runWindow(n, nums) {          // best 13-number window for a run (respects wrap option)
+  let best = null;
+  for (let s = 1; s <= 13; s++) {
+    if (!wrapOn() && s + n - 1 > 13) break;
+    const w = []; for (let k = 0; k < n; k++) w.push(((s - 1 + k) % 13) + 1);
+    if ([...nums].every((x) => w.includes(x))) {
+      const p = w.reduce((a, b) => a + b, 0);
+      if (!best || p > best.pts) best = { w, pts: p };
+    }
+  }
+  return best;
+}
 function analyse(ids) {                // -> {ok, pts, kind}
   const tiles = ids.map((i) => TILE[i]);
   const n = tiles.length;
@@ -878,9 +942,8 @@ function analyse(ids) {                // -> {ok, pts, kind}
     best = (real.length ? real[0].n : 13) * n; kind = "group";
   }
   if (n <= 13 && new Set(cols).size <= 1 && nums.size === real.length) {
-    let lo = 14 - n, ok = true;
-    if (real.length) { const mn = Math.min(...nums), mx = Math.max(...nums); ok = mx - mn + 1 <= n; lo = Math.min(mn, 14 - n); }
-    if (ok) { let p = 0; for (let k = lo; k < lo + n; k++) p += k; if (best === null || p > best) { best = p; kind = "run"; } }
+    const r = runWindow(n, nums);
+    if (r && (best === null || r.pts > best)) { best = r.pts; kind = "run"; }
   }
   return { ok: best !== null, pts: best || 0, kind };
 }
@@ -890,11 +953,9 @@ function orderSet(ids) {               // nice display order for a set
   const tiles = ids.map((i) => TILE[i]);
   const jok = tiles.filter((t) => t.c === JOKER), real = tiles.filter((t) => t.c !== JOKER);
   if (a.ok && a.kind === "run" && real.length) {
-    const n = ids.length, mn = Math.min(...real.map((t) => t.n));
-    const lo = Math.min(mn, 14 - n), out = [];
+    const r = runWindow(ids.length, new Set(real.map((t) => t.n)));
     const byNum = {}; for (const t of real) byNum[t.n] = t;
-    for (let k = lo; k < lo + n; k++) out.push(byNum[k] ? byNum[k].id : jok.pop().id);
-    return out;
+    return r.w.map((k) => (byNum[k] ? byNum[k].id : jok.pop().id));
   }
   real.sort((x, y) => (a.kind === "group" ? x.c - y.c : x.n - y.n || x.c - y.c));
   return real.concat(jok).map((t) => t.id);
@@ -960,18 +1021,23 @@ function backToRack() {
   changed();
 }
 function changed() {
+  clearHint();
   draw();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {      // share the table live with the others
     if (myDraft()) api("/api/act", { room, token, a: "draft", table: draft.table, rack: draft.rack }).catch(() => {});
   }, 250);
 }
-function flash(msg) { $("error").textContent = msg; $("error").classList.remove("hidden"); }
+function flash(msg, isHint) {
+  $("error").textContent = msg;
+  $("error").classList.toggle("hintmsg", !!isHint);
+  $("error").classList.remove("hidden");
+}
 
 function tapTile(id) {
   if (!myDraft()) return;
   if (!canMove(id)) {
-    flash("Before your first 30 points you can only make new sets with your own tiles.");
+    flash(`Before your first play (${view.options.first} points) you can only make new sets with your own tiles.`);
     return;
   }
   $("error").classList.add("hidden");
@@ -1005,13 +1071,16 @@ function render(v) {
     $("roomcode").textContent = v.room;
     if (!$("sharemsg").textContent) $("sharemsg").textContent = shareLink();
     $("lobbyinfo").innerHTML = `👋 You joined as <b style="color:${nameColour(v.me)}">${esc(v.me)}</b>.<br>`
-      + (v.is_host ? "Invite your friends (2–4 players), then press <b>Start game</b>."
+      + (v.is_host ? "Play alone, or invite friends (up to 4 players). Then press <b>Start game</b>."
                    : `Waiting for <b>${esc(v.host_name)}</b> to start the game…`);
     $("lobbylist").innerHTML = `<b>Players (${v.names.length}/${v.max})</b><br>` + v.names.map((n, k) =>
       `<span class="chip" style="background:${nameColour(n)}"></span>${k + 1}. ${esc(n)}`
       + (n === v.host_name ? `<span class="hostbadge">host</span>` : "")).join("<br>");
     $("hostbox").classList.toggle("hidden", !v.is_host);
-    if (v.is_host) fillSelect($("firstsel"), v.names);
+    if (v.is_host) { fillSelect($("firstsel"), v.names); loadOptions(v.options); }
+    $("rulesinfo").innerHTML = "<b>Game options:</b> " + describeOptions(v.options);
+    $("rulesinfo").classList.toggle("hidden", !!v.is_host);
+    $("startbtn").textContent = v.names.length === 1 ? "▶ Start solo game" : "▶ Start game";
     return;
   }
   show("game");
@@ -1057,15 +1126,17 @@ function draw() {
       : `<span class="chipname" style="color:${nameColour(p.name)}">${esc(p.name)}${you}${extra}</span>`;
   }).join("");
   $("poolinfo").textContent = v.pool + " tiles left to draw";
+  if (v.over && v.is_host) loadOptions(v.options);
 
   // status + buttons
   let status = "";
   const chk = mine ? checkDraft() : null;
   if (v.over) {
-    status = `🎉 <b>Game over</b> — ${esc(v.final.reason)}. <b>${esc(v.final.winner)} wins!</b> 🏆`;
+    status = v.solo ? `🎉 <b>Game over</b> — ${esc(v.final.reason)}.`
+                    : `🎉 <b>Game over</b> — ${esc(v.final.reason)}. <b>${esc(v.final.winner)} wins!</b> 🏆`;
   } else if (mine) {
     if (!v.initial_done) {
-      status = `<b>First play:</b> new sets from your own tiles worth <b>30+ points</b> (now <b>${chk.meld}</b>).`;
+      status = `<b>First play:</b> new sets from your own tiles worth <b>${v.options.first}+ points</b> (now <b>${chk.meld}</b>).`;
     } else {
       status = `Rearrange freely — every set must be valid when you end your turn.`;
     }
@@ -1073,18 +1144,19 @@ function draw() {
   } else {
     const me = v.players.find((p) => p.name === v.me);
     status = `<b>${esc(v.active_name)}</b> is playing — watch the table change.`
-           + (me && !me.out ? ` <span class="small">(Your first play needs 30+ points.)</span>` : "");
+           + (me && !me.out ? ` <span class="small">(Your first play needs ${v.options.first}+ points.)</span>` : "");
   }
   $("status").innerHTML = status;
   $("status").classList.toggle("over", !!v.over);
   $("btnrow").classList.toggle("hidden", !mine);
   if (mine) {
-    const ready = chk.played > 0 && !chk.bad.length && (v.initial_done || (chk.meldOk && chk.meld >= 30));
+    const ready = chk.played > 0 && !chk.bad.length && (v.initial_done || (chk.meldOk && chk.meld >= v.options.first));
     $("endbtn").disabled = !ready;
     $("endbtn").title = ready ? "" : (chk.played === 0 ? "Play at least one tile first"
-                                   : chk.bad.length ? "Set " + chk.bad.join(", ") + " is not valid yet" : "Your first play needs 30 points");
+                                   : chk.bad.length ? "Set " + chk.bad.join(", ") + " is not valid yet" : "Your first play needs " + v.options.first + " points");
+    $("hintbtn").classList.toggle("hidden", !v.options.hints);
     $("resetbtn").disabled = false;
-    $("drawbtn").textContent = v.pool > 0 ? "🎴 Draw a tile" : "⏭ Pass";
+    $("drawbtn").textContent = v.pool > 0 ? "🎴 Draw" : "⏭ Pass";
   }
   $("notes").innerHTML = (v.notes || []).map(esc).join("<br>");
 
@@ -1094,10 +1166,11 @@ function draw() {
   tableSets.forEach((ids, k) => {
     const row = document.createElement("div");
     const a = analyse(ids);
-    row.className = "set" + (mine ? (a.ok ? " ok" : " bad") : "");
+    row.className = "set" + (mine ? (a.ok ? " ok" : " bad") : "") + (hintSet === ids ? " hintset" : "");
     for (const id of ids) {
       const el = tileEl(id);
       if (mine && !startIds.has(id)) el.classList.add("fresh");
+      if (hintIds.has(id)) el.classList.add("hint");
       if (selected.has(id)) el.classList.add("sel");
       if (mine && !canMove(id)) el.classList.add("locked");
       el.addEventListener("click", () => tapTile(id));
@@ -1117,6 +1190,7 @@ function draw() {
   for (const id of sortRack(rackIds)) {
     const el = tileEl(id);
     if (selected.has(id)) el.classList.add("sel");
+    if (hintIds.has(id)) el.classList.add("hint");
     el.addEventListener("click", () => tapTile(id));
     rack.appendChild(el);
   }
@@ -1145,7 +1219,95 @@ function draw() {
   if (v.over && v.is_host) fillSelect($("againsel"), v.order.filter((n) => (v.present || []).includes(n)));
 }
 
+// ---- game options (host) ----
+const OPTION_FIELDS = [
+  ["jokers", "🃏 Jokers", [[2, "2 jokers (classic)"], [4, "4 jokers (easier)"]]],
+  ["first", "🎯 First play", [[30, "30 points (classic)"], [20, "20 points"], [0, "No minimum"]]],
+  ["start", "🧮 Starting tiles", [[14, "14 tiles (classic)"], [10, "10 tiles (quicker)"]]],
+  ["wrap", "🔁 Runs", [[false, "1 to 13 (classic)"], [true, "Wrap around (12-13-1)"]]],
+  ["hints", "💡 Hints", [[true, "Hint button on"], [false, "No hints"]]],
+];
+function buildOptions(box) {
+  box.innerHTML = OPTION_FIELDS.map(([key, label, choices]) =>
+    `<div><label>${label}</label><select data-opt="${key}">`
+    + choices.map(([val, text]) => `<option value="${String(val)}">${text}</option>`).join("")
+    + `</select></div>`).join("");
+  box.querySelectorAll("select").forEach((sel) => sel.addEventListener("change", () => {
+    for (const other of document.querySelectorAll(`select[data-opt="${sel.dataset.opt}"]`)) other.value = sel.value;
+    optionsTouched = true;
+  }));
+}
+let optionsTouched = false;
+function loadOptions(o) {
+  if (optionsTouched || !o) return;
+  for (const sel of document.querySelectorAll("select[data-opt]")) sel.value = String(o[sel.dataset.opt]);
+}
+function readOptions() {
+  const o = {};
+  for (const sel of $("opts1").querySelectorAll("select")) {
+    const v = sel.value;
+    o[sel.dataset.opt] = v === "true" ? true : v === "false" ? false : parseInt(v, 10);
+  }
+  return o;
+}
+function describeOptions(o) {
+  if (!o) return "";
+  return [`${o.jokers} jokers`, o.first ? `first play ${o.first}+ points` : "no minimum first play",
+          `${o.start} starting tiles`, o.wrap ? "runs wrap around (12-13-1)" : "runs 1–13",
+          o.hints ? "hints on" : "no hints"].join(" · ");
+}
+buildOptions($("opts1")); buildOptions($("opts2"));
+
+// ---- hints: a move you can make with your own tiles (no rearranging) ----
+let hintIds = new Set(), hintSet = null;
+function clearHint() { hintIds = new Set(); hintSet = null; }
+function findHint() {
+  const rack = draft.rack;
+  let bestNew = null;
+  for (let a = 0; a < rack.length; a++) for (let b = a + 1; b < rack.length; b++) for (let c = b + 1; c < rack.length; c++) {
+    let ids = [rack[a], rack[b], rack[c]];
+    if (!analyse(ids).ok) continue;
+    for (const x of rack)                // grow it with real tiles (keep jokers for when they're needed)
+      if (!ids.includes(x) && TILE[x].c !== JOKER && analyse(ids.concat([x])).ok) ids = ids.concat([x]);
+    const pts = analyse(ids).pts;
+    const jokers = ids.filter((i) => TILE[i].c === JOKER).length;
+    const better = !bestNew || ids.length - jokers > bestNew.real
+      || (ids.length - jokers === bestNew.real && (jokers < bestNew.jokers || (jokers === bestNew.jokers && pts > bestNew.pts)));
+    if (better) bestNew = { ids, pts, jokers, real: ids.length - jokers };
+  }
+  let bestAdd = null;
+  if (view.initial_done) {
+    draft.table.forEach((set, k) => {
+      let ids = [];
+      for (const x of rack) if (TILE[x].c !== JOKER && analyse(set.concat(ids, [x])).ok) ids = ids.concat([x]);
+      if (ids.length && (!bestAdd || ids.length > bestAdd.ids.length)) bestAdd = { set, k, ids };
+    });
+  }
+  if (bestNew && (!bestAdd || bestNew.real >= bestAdd.ids.length)) return { kind: "new", ...bestNew };
+  if (bestAdd) return { kind: "add", ...bestAdd };
+  return null;
+}
+function showHint() {
+  if (!myDraft()) return;
+  clearHint();
+  const h = findHint();
+  if (!h) {
+    flash("💡 No simple move with your own tiles. You might need to rearrange the table — or draw a tile.", true);
+    draw(); return;
+  }
+  selected = new Set(h.ids); hintIds = new Set(h.ids);
+  const names = h.ids.map((i) => { const t = TILE[i]; return t.c === JOKER ? "★" : TILE_COLOURS[t.c] + " " + t.n; }).join(", ");
+  if (h.kind === "new") {
+    flash(`💡 Make a new set: ${names} (${h.pts} points). They're selected — tap ➕ New set.`, true);
+  } else {
+    hintSet = h.set;
+    flash(`💡 ${names} ${h.ids.length === 1 ? "fits" : "fit"} on the glowing set. They're selected — tap its + button.`, true);
+  }
+  draw();
+}
+
 // ---- buttons ----
+$("hintbtn").addEventListener("click", showHint);
 $("newset").addEventListener("click", newSet);
 $("torack").addEventListener("click", backToRack);
 $("sortnum").addEventListener("click", () => { rackMode = "num"; store("tiles_sort", rackMode); draw(); });
@@ -1180,8 +1342,8 @@ $("codejoin").addEventListener("click", () => {
 $("codein").addEventListener("keydown", (e) => { if (e.key === "Enter") $("codejoin").click(); });
 $("name").addEventListener("keydown", (e) => { if (e.key === "Enter") (room ? join : create)(); });
 $("sharebtn").addEventListener("click", invite);
-$("startbtn").addEventListener("click", () => startGame($("firstsel").value));
-$("againbtn").addEventListener("click", () => { draft = null; draftTurn = null; startGame($("againsel").value); });
+$("startbtn").addEventListener("click", () => startGame($("firstsel").value, readOptions()));
+$("againbtn").addEventListener("click", () => { draft = null; draftTurn = null; startGame($("againsel").value, readOptions()); });
 $("chatsend").addEventListener("click", sendChat);
 $("chatin").addEventListener("keydown", (e) => { if (e.key === "Enter") sendChat(); });
 $("chatpeek").addEventListener("click", () => { $("chatpeek").classList.add("hidden");
@@ -1214,6 +1376,7 @@ class Room:
         self.code = code
         self.kind = "tiles"
         self.max_players = MAX_PLAYERS
+        self.options = dict(DEFAULT_OPTIONS)
         self.members = []      # {"name", "token", "pidx", "seen", "left"}
         self.host = None       # the member who can start / restart the game
         self.game = None
@@ -1335,21 +1498,23 @@ class Room:
             self.bump([f"{m['name']} left the game. Their turns are skipped."])
         self.pick_host()
 
-    def start(self, first):
+    def start(self, first, options=None):
         now = time.time()
         self.members = [m for m in self.present()
                         if m is self.host or now - m["seen"] < PHONE_TIMEOUT]
         names = [m["name"] for m in self.members]
         if first not in names:
             first = None
-        self.game = TilesGame(names, pick_first(names, first))
+        if options is not None:
+            self.options = clean_options(options)
+        self.game = TilesGame(names, pick_first(names, first), self.options)
         for k, m in enumerate(self.members):
             m["pidx"] = k
         self.bump([f"Game started — good luck! {names[self.game.active]} starts."])
 
     # what one player is allowed to see -----------------------------------------
     def view(self, m):
-        base = {"room": self.code, "kind": self.kind, "max": self.max_players,
+        base = {"room": self.code, "kind": self.kind, "max": self.max_players, "options": self.options,
                 "me": m["name"], "version": self.version,
                 "is_host": m is self.host, "host_name": self.host["name"] if self.host else "",
                 "chat": self.chat[-50:]}
@@ -1421,7 +1586,7 @@ def handle_api(path, query, data):
     elif path == "/api/start":
         if m is room.host and (room.game is None or room.game.over):
             first = data.get("first")
-            room.start(first if isinstance(first, str) else None)
+            room.start(first if isinstance(first, str) else None, data.get("options"))
     elif path == "/api/chat":
         room.add_chat(m["name"], data.get("text"))
     elif path == "/api/leave":
